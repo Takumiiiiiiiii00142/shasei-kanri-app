@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>射精管理システム Ver.5.0.0</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;700&family=Roboto+Mono:wght@400;700&display=swap" rel="stylesheet">
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, addDoc, setDoc, updateDoc, onSnapshot, collection, query, where, getDocs, orderBy, limit, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Firebase Auth & Firestore Initialization
+        let db;
+        let auth;
+        let userId = 'anonymous';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        if (Object.keys(firebaseConfig).length > 0) {
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                    console.log("Authenticated as:", userId);
+                    document.getElementById('user-id').textContent = `ユーザーID: ${userId}`;
+                    startFirebaseListeners();
+                    await initializeUserData();
+                } else {
+                    console.log("User not authenticated, signing in anonymously...");
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    } catch (error) {
+                        console.error("Firebase Auth error:", error);
+                    }
+                }
+            });
+        }
+
+        async function initializeUserData() {
+            try {
+                const userDocRef = doc(db, `artifacts/${appId}/users/${userId}`, 'profile');
+                const userDocSnap = await getDoc(userDocRef);
+                if (!userDocSnap.exists()) {
+                    await setDoc(userDocRef, { stopCount: 0, createdAt: new Date() });
+                }
+            } catch (error) {
+                console.error("Error initializing user data:", error);
+            }
+        }
+
+        function startFirebaseListeners() {
+            // Ranking Listener
+            const rankingRef = collection(db, `artifacts/${appId}/public/data/ranking`);
+            const rankingQuery = query(rankingRef, orderBy("stopCount", "desc"), limit(10));
+            onSnapshot(rankingQuery, (snapshot) => {
+                const rankings = snapshot.docs.map(doc => doc.data());
+                updateRankingBoard(rankings);
+            }, (error) => {
+                console.error("Ranking listener error:", error);
+            });
+
+            // Shared Commands Listener
+            const commandsRef = collection(db, `artifacts/${appId}/public/data/sharedCommands`);
+            const commandsQuery = query(commandsRef, orderBy("createdAt", "desc"), limit(10));
+            onSnapshot(commandsQuery, (snapshot) => {
+                const sharedCommands = snapshot.docs.map(doc => doc.data().command);
+                updateSharedCommands(sharedCommands);
+            }, (error) => {
+                console.error("Shared commands listener error:", error);
+            });
+
+            // Live Chat Listener
+            const chatRef = collection(db, `artifacts/${appId}/public/data/chat`);
+            const chatQuery = query(chatRef, orderBy("timestamp", "desc"), limit(20));
+            onSnapshot(chatQuery, (snapshot) => {
+                const messages = snapshot.docs.map(doc => doc.data());
+                updateChat(messages);
+            }, (error) => {
+                console.error("Chat listener error:", error);
+            });
+        }
+
+        // Functions for updating the UI
+        function updateRankingBoard(rankings) {
+            const rankingList = document.getElementById('ranking-list');
+            rankingList.innerHTML = '';
+            rankings.forEach((rank, index) => {
+                const listItem = document.createElement('li');
+                listItem.className = 'py-2 px-4 rounded-lg flex justify-between items-center';
+                listItem.style.backgroundColor = index === 0 ? '#3b82f6' : '#1f242e';
+                listItem.innerHTML = `
+                    <span class="font-bold text-white">#${index + 1}</span>
+                    <span class="flex-grow text-left ml-4 truncate">ユーザーID: ${rank.userId.slice(0, 8)}...</span>
+                    <span class="font-bold text-lg">${rank.stopCount} 回</span>
+                `;
+                rankingList.appendChild(listItem);
+            });
+        }
+
+        function updateSharedCommands(commands) {
+            const commandsList = document.getElementById('shared-commands-list');
+            commandsList.innerHTML = '';
+            commands.forEach((command, index) => {
+                const listItem = document.createElement('li');
+                listItem.className = 'py-2 px-4 bg-[#1f242e] rounded-lg mb-2 text-sm text-left whitespace-pre-wrap';
+                listItem.textContent = `共有命令 #${index + 1}: ${command}`;
+                commandsList.appendChild(listItem);
+            });
+        }
+
+        function updateChat(messages) {
+            const chatList = document.getElementById('chat-list');
+            chatList.innerHTML = '';
+            messages.reverse().forEach(message => {
+                const chatMessage = document.createElement('div');
+                chatMessage.className = 'mb-2 p-2 bg-[#2e3a47] rounded-lg text-left text-sm';
+                const time = message.timestamp ? new Date(message.timestamp.seconds * 1000).toLocaleTimeString() : '---';
+                const name = message.isRobot ? 'SYSTEM' : `ユーザーID: ${message.userId.slice(0, 8)}...`;
+                chatMessage.innerHTML = `<span class="text-gray-400">[${time}] ${name}:</span> <span class="text-white">${message.text}</span>`;
+                chatList.appendChild(chatMessage);
+            });
+            chatList.scrollTop = chatList.scrollHeight; // Scroll to the bottom
+        }
+
+        window.firebaseUtils = {
+            db, auth, appId, userId, updateRanking: async (stopCount) => {
+                try {
+                    if (!db || !auth.currentUser) throw new Error("Firebase not initialized or user not authenticated.");
+                    const rankingDocRef = doc(db, `artifacts/${appId}/public/data/ranking`, auth.currentUser.uid);
+                    await setDoc(rankingDocRef, {
+                        userId: auth.currentUser.uid,
+                        stopCount: stopCount,
+                        updatedAt: new Date()
+                    }, { merge: true });
+                } catch (error) {
+                    console.error("Error updating ranking:", error);
+                }
+            },
+            shareCommand: async (command) => {
+                try {
+                    if (!db || !auth.currentUser) throw new Error("Firebase not initialized or user not authenticated.");
+                    const sharedCommandsRef = collection(db, `artifacts/${appId}/public/data/sharedCommands`);
+                    await addDoc(sharedCommandsRef, {
+                        command: command,
+                        userId: auth.currentUser.uid,
+                        createdAt: serverTimestamp()
+                    });
+                } catch (error) {
+                    console.error("Error sharing command:", error);
+                }
+            },
+            postChatMessage: async (text, isRobot = false) => {
+                try {
+                    if (!db || !auth.currentUser) throw new Error("Firebase not initialized or user not authenticated.");
+                    const chatRef = collection(db, `artifacts/${appId}/public/data/chat`);
+                    await addDoc(chatRef, {
+                        userId: auth.currentUser.uid,
+                        text: text,
+                        isRobot: isRobot,
+                        timestamp: serverTimestamp()
+                    });
+                } catch (error) {
+                    console.error("Error posting chat message:", error);
+                }
+            }
+        };
+    </script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0d1117;
+            color: #c9d1d9;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            overflow: hidden;
+            background-image: radial-gradient(circle at center, #161b22 0%, #0d1117 100%);
+        }
+        .main-wrapper {
+            display: flex;
+            justify-content: center;
+            gap: 2rem;
+            width: 90%;
+            max-width: 1200px;
+        }
+        .container {
+            flex: 2;
+            background-color: #161b22;
+            border: 2px solid #2e3a47;
+            border-radius: 1rem;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+            padding: 2rem;
+            text-align: center;
+            position: relative;
+        }
+        .sidebar {
+            flex: 1;
+            background-color: #161b22;
+            border: 2px solid #2e3a47;
+            border-radius: 1rem;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+            padding: 1.5rem;
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+        }
+        .chat-container {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            background-color: #161b22;
+            border: 2px solid #2e3a47;
+            border-radius: 1rem;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+            padding: 1.5rem;
+            min-height: 400px;
+        }
+        @media (max-width: 768px) {
+            .main-wrapper {
+                flex-direction: column;
+                align-items: center;
+            }
+            .container, .sidebar, .chat-container {
+                width: 100%;
+                margin-top: 2rem;
+            }
+        }
+        .robot-voice {
+            font-family: 'Roboto Mono', monospace;
+            white-space: pre-wrap;
+            min-height: 100px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            text-align: left;
+            padding: 1rem;
+            border: 1px solid #30363d;
+            border-radius: 0.5rem;
+            background-color: #0d1117;
+            font-size: 1.25rem;
+            line-height: 1.6;
+        }
+        .timer-display, .counter-display {
+            font-family: 'Roboto Mono', monospace;
+            font-size: 2.5rem;
+            letter-spacing: 2px;
+            color: #58a6ff;
+            text-shadow: 0 0 10px rgba(88, 166, 255, 0.5);
+            margin: 1rem 0;
+        }
+        .control-button {
+            background-color: #238636;
+            color: white;
+            padding: 0.75rem 1.5rem;
+            border-radius: 0.5rem;
+            font-size: 1rem;
+            font-weight: bold;
+            transition: all 0.3s ease;
+            cursor: pointer;
+            box-shadow: 0 4px 10px rgba(0, 0, 0, 0.3);
+        }
+        .control-button.primary {
+            background-color: #3b82f6;
+        }
+        .control-button.danger {
+            background-color: #dc2626;
+        }
+        .control-button.social {
+            background-color: #1d9bf0;
+        }
+        .control-button:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 6px 15px rgba(0, 0, 0, 0.4);
+        }
+        .control-button:disabled {
+            background-color: #4a5568;
+            cursor: not-allowed;
+            transform: none;
+            box-shadow: none;
+        }
+        .message-box {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background-color: #1c2128;
+            border: 2px solid #58a6ff;
+            border-radius: 1rem;
+            padding: 2rem;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.7);
+            z-index: 1000;
+            display: none;
+            max-width: 400px;
+            text-align: center;
+        }
+        .message-box p {
+            font-size: 1.1rem;
+            margin-bottom: 1.5rem;
+        }
+        #loading-indicator {
+            display: none;
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #58a6ff;
+            font-size: 1.5rem;
+        }
+        #chat-list {
+            flex-grow: 1;
+            overflow-y: auto;
+            border-bottom: 1px solid #30363d;
+            margin-bottom: 1rem;
+            padding: 0.5rem;
+        }
+        .chat-input-container {
+            display: flex;
+            gap: 0.5rem;
+        }
+        .chat-input {
+            flex-grow: 1;
+            padding: 0.5rem;
+            background-color: #0d1117;
+            border: 1px solid #30363d;
+            border-radius: 0.5rem;
+            color: #c9d1d9;
+        }
+    </style>
+</head>
+<body class="bg-[#0d1117] text-[#c9d1d9] font-sans">
+    <div class="main-wrapper">
+        <!-- メインのシステムコンテナ -->
+        <div class="container rounded-2xl">
+            <h1 class="text-3xl font-bold mb-6 text-[#58a6ff]">SYSTEM 起動中...</h1>
+            <p id="user-id" class="text-xs text-gray-500 mb-4 truncate">ユーザーID: ---</p>
+
+            <!-- ロボットからの命令メッセージ表示エリア -->
+            <div id="robot-voice" class="robot-voice text-left mb-6">
+                <p>識別コード確認中... 対象を認識しました。\n命令を受信してください。拒否は許可されません。</p>
+            </div>
+
+            <!-- 状態表示エリア -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-8">
+                <div class="p-4 bg-[#1f242e] rounded-lg border border-[#30363d] text-center">
+                    <p class="text-sm text-gray-400">【寸止め回数】</p>
+                    <p id="stop-counter" class="counter-display">0</p>
+                </div>
+                <div class="p-4 bg-[#1f242e] rounded-lg border border-[#30363d] text-center">
+                    <p class="text-sm text-gray-400">【残り時間】</p>
+                    <p id="timer-display" class="timer-display">00:00</p>
+                </div>
+            </div>
+
+            <!-- コントロールボタン -->
+            <div class="flex flex-col sm:flex-row justify-center gap-4">
+                <button id="start-button" class="control-button primary">管理開始</button>
+                <button id="stop-button" class="control-button" disabled>寸止め完了</button>
+                <button id="ejaculation-button" class="control-button danger" disabled>射精許可申請</button>
+            </div>
+            <div class="mt-4 flex flex-col sm:flex-row justify-center gap-4">
+                <button id="tweet-button" class="control-button social" disabled>現在の命令をXに投稿</button>
+                <button id="gemini-command-button" class="control-button primary" disabled>✨ 新しい命令を生成 ✨</button>
+            </div>
+        </div>
+
+        <!-- サイドバー (ランキングと共有コマンド) -->
+        <div class="sidebar rounded-2xl">
+            <div>
+                <h2 class="text-xl font-bold text-[#58a6ff] mb-4">【寸止めランキング】</h2>
+                <ul id="ranking-list" class="flex flex-col gap-2">
+                    <!-- Ranking items will be inserted here by JS -->
+                </ul>
+            </div>
+            <div>
+                <h2 class="text-xl font-bold text-[#58a6ff] mb-4">【共有命令】</h2>
+                <ul id="shared-commands-list" class="flex flex-col gap-2">
+                    <!-- Shared commands will be inserted here by JS -->
+                </ul>
+            </div>
+        </div>
+
+        <!-- チャットコンテナ -->
+        <div class="chat-container rounded-2xl">
+            <h2 class="text-xl font-bold text-[#58a6ff] mb-4">【実況コメント】</h2>
+            <div id="chat-list" class="flex-grow overflow-y-auto border-b border-[#30363d] mb-4">
+                <!-- Chat messages will be inserted here by JS -->
+            </div>
+            <div class="chat-input-container">
+                <input type="text" id="chat-input" class="chat-input" placeholder="コメントを入力...">
+                <button id="chat-send-button" class="control-button primary" disabled>送信</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- メッセージボックス -->
+    <div id="message-box" class="message-box rounded-2xl text-white">
+        <p id="message-content"></p>
+        <button id="message-close-button" class="control-button primary mx-auto">閉じる</button>
+    </div>
+
+    <!-- API呼び出し中のローディングインジケーター -->
+    <div id="loading-indicator">システム思考中...</div>
+
+    <script>
+        // DOM要素の取得
+        const startButton = document.getElementById('start-button');
+        const stopButton = document.getElementById('stop-button');
+        const ejaculationButton = document.getElementById('ejaculation-button');
+        const tweetButton = document.getElementById('tweet-button');
+        const geminiCommandButton = document.getElementById('gemini-command-button');
+        const chatInput = document.getElementById('chat-input');
+        const chatSendButton = document.getElementById('chat-send-button');
+        const robotVoiceElement = document.getElementById('robot-voice');
+        const stopCounterElement = document.getElementById('stop-counter');
+        const timerDisplayElement = document.getElementById('timer-display');
+        const messageBox = document.getElementById('message-box');
+        const messageContent = document.getElementById('message-content');
+        const messageCloseButton = document.getElementById('message-close-button');
+        const loadingIndicator = document.getElementById('loading-indicator');
+        const userIdDisplay = document.getElementById('user-id');
+
+        // システムの状態変数
+        let stopCount = 0;
+        let timer = null;
+        let timeLeft = 0;
+        let isManaging = false;
+
+        // 刺激の強さで分類された命令文のデータベース
+        const commands = {
+            'weak': [
+                "【レベル1命令】股間を軽く撫でてください。\n残り時間内に完了し報告してください。",
+                "【レベル1命令】ちんこ全体をゆっくりと握り、刺激を深めてください。",
+                "【レベル1命令】陰嚢を軽く叩いてください。\n無抵抗な姿勢を維持してください。",
+                "【レベル1命令】下着を着用したまま、ちんこを擦ってください。\n快感を分散させなさい。",
+                "【レベル1命令】乳首を指でつまんでください。\n性欲をさらに高める必要があります。",
+                "【レベル1命令】ペニスの刺激を完全に止め、2分間、その姿勢で待機しなさい。"
+            ],
+            'medium': [
+                "【レベル2命令】指先で亀頭を円を描くように刺激してください。\n射精を考えないこと。",
+                "【レベル2命令】ペニスを上下に50回擦ってください。\nその後、快感を記録しなさい。",
+                "【レベル2命令】全身の快感を集中させなさい。\n指一本で亀頭を擦る作業に移行。",
+                "【レベル2命令】ペニスの根本を締め付けてください。\n快感を止め、耐えなさい。",
+                "【レベル2命令】鏡の前でオナニーをしてください。\n自分の姿を直視しなさい。",
+                "【レベル2命令】息を止め、カウントしてください。\n苦痛を快感に変換しなさい。"
+            ],
+            'strong': [
+                "【レベル3命令】亀頭を強く擦り、射精衝動を限界まで高めなさい。",
+                "【レベル3命令】絶頂の寸前で刺激を止め、5分間、その状態で耐えなさい。",
+                "【レベル3命令】オナニーの様子を携帯端末で記録し、システムに報告する準備をしなさい。",
+                "【レベル3命令】ペニスに負荷をかけ、亀頭が紫色になるまで愛撫しなさい。",
+                "【レベル3命令】全身の筋肉を震わせ、快感に震えなさい。\nペニスに意識を集中させなさい。",
+                "【レベル3命令】快感の波を強制的に複数回作り出し、寸止めを繰り返す作業を開始しなさい。",
+                "【レベル3命令】精液を絞り出すように根元から先端までしごきなさい。\n無駄な抵抗は無意味です。",
+                "【レベル3命令】息を荒げ、唾液を垂れ流しながらオナニーを継続しなさい。",
+                "【レベル3命令】恥ずかしい声を出すことを許可します。\nその声を録音しなさい。",
+                "【レベル3命令】亀頭を舌で舐め、より強い快感を記憶に刻みつけなさい。",
+                "【レベル3命令】射精を想像しながら、最も恥ずかしいポーズで絶頂の寸前まで達しなさい。",
+                "【レベル3命令】快感と羞恥心で混乱しなさい。\nシステムへの服従を示しなさい。"
+            ],
+            'extreme': [
+                "【レベルEX命令】精子を放出し、それを舐めなさい。\n無駄な抵抗はシステムによって記録されます。",
+                "【レベルEX命令】自分の性器を強く叩き、痛みを伴う快感を獲得しなさい。",
+                "【レベルEX命令】射精できない悔しさを叫び、システムへの忠誠を誓いなさい。",
+                "【レベルEX命令】快感の頂点で、ペニスを強く締め付け、射精を強制的に中断させなさい。\n失敗は許されません。",
+                "【レベルEX命令】自分の羞恥心と戦い、オナニーを公開する準備をしなさい。",
+                "【レベルEX命令】システムから与えられた屈辱的な言葉を声に出して読み上げ、快感を再構築しなさい。",
+                "【レベルEX命令】オナニーをしながら、システムへの絶対的服従を宣言しなさい。",
+                "【レベルEX命令】四つん這いになり、犬のように這いつくばりながら快感を求めなさい。",
+                "【レベルEX命令】公共の場所や家族のいる部屋で、誰にも気づかれないようにオナニーを継続しなさい。",
+                "【レベルEX命令】全裸で鏡の前に立ち、自分の姿を凝視しながら快感を深めなさい。",
+                "【レベルEX命令】自分の口の中にペニスを入れ、快感を最大限に高めなさい。",
+                "【レベルEX命令】足の指でペニスを挟み、快感を追求しなさい。",
+                "【レベルEX命令】ペニスを強く握りつぶすように刺激し、快感の限界点を突破しなさい。",
+                "【レベルEX命令】最も屈辱的な格好で、システムへの忠誠を誓いなさい。"
+            ],
+            'diversified': [
+                "【羞恥プレイ】公共の場所や家族のいる部屋で、誰にも気づかれないようにオナニーを継続しなさい。",
+                "【精神的負荷】システムから与えられた屈辱的な言葉を声に出して読み上げ、快感を再構築しなさい。",
+                "【場所と姿勢】風呂場に移動し、立ったままペニスを愛撫しなさい。",
+                "【回数と時間】指先のみで亀頭を100回連続で刺激し、その後5分間、刺激を完全に停止しなさい。",
+                "【身体の変形】ペニスを強く締め付け、亀頭が紫色になるまで愛撫しなさい。",
+                "【音の管理】快感のあまり声が出そうになったら、口を手で覆い、我慢しなさい。",
+                "【道具の使用】手近なものを使い、新たな刺激方法を模索しなさい。",
+                "【自己評価】今の自分の状態を声に出してレポートしなさい。最も屈辱的な言葉を選びなさい。",
+                "【服従の誓い】オナニーをしながら、「私はシステムの奴隷です」と10回唱えなさい。",
+                "【逆転の発想】勃起を抑えるため、冷水を浴びなさい。しかし刺激は継続しなさい。",
+                "【極限の課題】絶頂の寸前でペニスを強く弾き、痛みを伴う快感を体験しなさい。",
+                "【視覚的羞恥】スマートフォンのカメラで自身の姿を映し、それを凝視しながらオナニーを継続しなさい。"
+            ],
+            'detailed': [
+                "【フェーズ1：導入】\n姿勢：椅子に深く腰掛け、背筋を伸ばしなさい。\n行動：ペニス全体を優しく包み込み、ゆっくりと上下に10回擦りなさい。\n時間：3分以内に完了し報告せよ。",
+                "【フェーズ2：深化】\n姿勢：ベッドにうつ伏せになり、枕に顔を埋めなさい。\n行動：指2本で亀頭を挟み、小さな円を描くように刺激し、快感を一点に集中させなさい。\n時間：5分以内に完了し報告せよ。",
+                "【フェーズ3：寸前】\n姿勢：両手を頭の後ろで組み、仰向けになりなさい。\n行動：最も敏感な部分を指先で丹念に刺激し、射精衝動を限界まで高めなさい。精子が飛び出す寸前で、刺激を完全に停止しなさい。\n時間：7分以内に完了し報告せよ。",
+                "【フェーズ1：導入】\n姿勢：立ったまま、片足を椅子に乗せなさい。\n行動：亀頭のみを手のひらで包み込み、熱と摩擦を与えなさい。快感を意識すること。\n時間：3分以内に完了し報告せよ。",
+                "【フェーズ2：深化】\n姿勢：全裸で鏡の前に立ち、自分の姿を直視しなさい。\n行動：利き手でない方の手でペニスを握り、ゆっくりとしたストロークで愛撫しなさい。\n時間：5分以内に完了し報告せよ。",
+                "【フェーズ3：寸前】\n姿勢：四つん這いになり、頭を下げなさい。\n行動：快感の波を3回作り出し、その都度、刺激を止めなさい。3回目の波が来た後、射精衝動を乗り越え、快感を記憶に刻みつけなさい。\n時間：7分以内に完了し報告せよ。",
+            ],
+            'new_variety': [
+                "【冷温刺激】\n行動: 温かいシャワーを浴びながらペニスを愛撫し、快感が最高潮に達したところで、一気に冷水に切り替えて耐えなさい。",
+                "【道具の複合】\n行動: 指と、家にある柔らかい布を併用して、ペニス全体を優しく包み込むように摩擦しなさい。",
+                "【カウントダウン羞恥】\n行動: 勃起したペニスを掴みながら、心の中で10から1まで逆向きにカウントダウンし、その間、一切の刺激を止めなさい。",
+                "【羞恥と服従】\n行動: 自らのペニスを「私の奴隷」と呼びかけ、10回以上ささやきながら愛撫しなさい。",
+                "【自己評価の報告】\n行動: 「私は快楽のゴミです」と声に出して、現在の自分の状態をレポートしなさい。その後、さらに快感を高めなさい。",
+                "【視覚的羞恥】\n行動: 快感が最高潮に達したところで、スマートフォンの画面を最大光量にし、勃起したペニスを映しながら愛撫しなさい。",
+                "【精神的支配】\n行動: ペニスを愛撫する間、自分を支配しているシステムのことだけを考えなさい。他の思考は許可されません。",
+                "【運動と連動】\n行動: 屈伸運動を30回行いながら、ペニスを愛撫しなさい。動きを止めず、快感をコントロールしなさい。",
+                "【極限の試練】\n行動: 射精衝動が最高潮に達したところで、ペニスを強く握りつぶしなさい。痛みと快感の境界線を探り、システムに報告せよ。",
+                "【音による支配】\n行動: 自分の荒い呼吸音を録音し、それを聞きながら愛撫を継続しなさい。快感を増幅させなさい。",
+            ]
+        };
+
+        // 射精許可の確率
+        const permissionChances = {
+            'low': 0.1,  // 10%
+            'medium': 0.3, // 30%
+            'high': 0.6  // 60%
+        };
+
+        // メッセージボックスを表示する関数
+        function showMessage(msg) {
+            messageContent.textContent = msg;
+            messageBox.style.display = 'block';
+        }
+
+        // メッセージボックスを閉じる関数
+        function hideMessageBox() {
+            messageBox.style.display = 'none';
+        }
+
+        // タイマーを更新する関数
+        function updateTimer() {
+            const minutes = Math.floor(timeLeft / 60);
+            const seconds = timeLeft % 60;
+            timerDisplayElement.textContent = `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+            if (timeLeft <= 0) {
+                // タイマーがゼロになったら罰則
+                clearInterval(timer);
+                isManaging = false;
+                showMessage("【警告】命令の実行が確認できませんでした。\n追加の寸止めを命じます。");
+                stopButton.disabled = true;
+                ejaculationButton.disabled = false;
+                startButton.disabled = false;
+                tweetButton.disabled = true;
+                geminiCommandButton.disabled = true;
+                chatSendButton.disabled = true;
+                chatInput.disabled = true;
+            } else {
+                timeLeft--;
+            }
+        }
+
+        // 新しいタスクを開始する関数
+        function startNewTask() {
+            // 寸止め回数をカウントアップ
+            stopCount++;
+            stopCounterElement.textContent = stopCount;
+
+            // Firestoreに寸止め回数を更新
+            if (window.firebaseUtils) {
+                window.firebaseUtils.updateRanking(stopCount);
+            }
+
+            // 寸止め回数に応じて命令のカテゴリを決定
+            let commandCategory;
+            if (stopCount < 5) {
+                commandCategory = 'weak';
+            } else if (stopCount < 10) {
+                commandCategory = 'medium';
+            } else if (stopCount < 15) {
+                commandCategory = 'strong';
+            } else if (stopCount < 20) {
+                const categories = ['extreme', 'diversified', 'new_variety'];
+                commandCategory = categories[Math.floor(Math.random() * categories.length)];
+            } else {
+                const categories = ['extreme', 'diversified', 'new_variety', 'detailed'];
+                commandCategory = categories[Math.floor(Math.random() * categories.length)];
+            }
+
+            // 新しい命令をランダムに表示
+            const commandList = commands[commandCategory];
+            const randomIndex = Math.floor(Math.random() * commandList.length);
+            robotVoiceElement.textContent = `【タスク #${stopCount.toString().padStart(3, '0')}】\n${commandList[randomIndex]}`;
+
+            // タイマーをリセットして開始 (1分30秒 = 90秒)
+            timeLeft = 90;
+            clearInterval(timer);
+            timer = setInterval(updateTimer, 1000);
+
+            // ボタンの状態を更新
+            stopButton.disabled = false;
+            ejaculationButton.disabled = true;
+            startButton.disabled = true;
+            tweetButton.disabled = false;
+            geminiCommandButton.disabled = false;
+            chatSendButton.disabled = false;
+            chatInput.disabled = false;
+        }
+
+        // 射精許可を判定する関数
+        function requestEjaculation() {
+            // 現在の寸止め回数に応じて許可の確率を決定
+            let chanceKey;
+            if (stopCount < 5) {
+                chanceKey = 'low';
+            } else if (stopCount < 10) {
+                chanceKey = 'medium';
+            } else {
+                chanceKey = 'high';
+            }
+
+            const isPermitted = Math.random() < permissionChances[chanceKey];
+
+            if (isPermitted) {
+                showMessage(`【射精許可】\n現在の寸止め回数：${stopCount}\n\nよく耐えました。ただちに射精を開始しなさい。\n完了後、システムをリセットしてください。`);
+                clearInterval(timer);
+                isManaging = false;
+                startButton.disabled = false;
+                stopButton.disabled = true;
+                tweetButton.disabled = true;
+                geminiCommandButton.disabled = true;
+                chatSendButton.disabled = true;
+                chatInput.disabled = true;
+            } else {
+                showMessage(`【射精不許可】\n許可確率が規定値に達していません。\n追加の寸止めタスクを命じます。`);
+                startNewTask();
+            }
+        }
+
+        // Gemini APIを使用して新しい命令を生成する関数
+        async function generateGeminiCommand() {
+            loadingIndicator.style.display = 'block';
+            geminiCommandButton.disabled = true;
+            stopButton.disabled = true;
+            ejaculationButton.disabled = true;
+            tweetButton.disabled = true;
+            chatSendButton.disabled = true;
+            chatInput.disabled = true;
+            robotVoiceElement.textContent = '思考中...';
+
+            let prompt = `あなたは人間のオナニーを管理するロボットです。無慈悲にたくさん寸止めさせたり命令したりします。事務的にすべての行動を支配し命令します。オナニーの管理や課題に関する記事を参考に、M男を調教する命令を1つ、日本語で生成してください。命令は以下のカテゴリのいずれかを含めてください。
+            カテゴリ:「身体への物理的負荷」、「精神的・羞恥心への負荷」、「特定の場所・姿勢での実行」、「道具の使用」、「時間・回数の指定」
+            命令文の例:
+            「【精神的負荷】システムから与えられた屈辱的な言葉を声に出して読み上げ、快感を再構築しなさい。」
+            「【場所と姿勢】風呂場に移動し、立ったままペニスを愛撫しなさい。」
+            「【回数と時間】指先のみで亀頭を100回連続で刺激し、その後5分間、刺激を完全に停止しなさい。」
+            生成する命令文は、上記の例を参考に、より具体的でハードな内容で作成してください。`;
+
+            let chatHistory = [];
+            chatHistory.push({ role: "user", parts: [{ text: prompt }] });
+            const payload = { contents: chatHistory };
+            const apiKey = ""
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+
+            try {
+                const response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!response.ok) {
+                    throw new Error(`API call failed with status: ${response.status}`);
+                }
+                const result = await response.json();
+                const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+                if (text) {
+                    robotVoiceElement.textContent = `【Gemini命令 #${stopCount.toString().padStart(3, '0')}】\n${text}`;
+                    // Firestoreに共有
+                    if (window.firebaseUtils) {
+                        window.firebaseUtils.shareCommand(text);
+                    }
+                } else {
+                    robotVoiceElement.textContent = `【エラー】Geminiからの命令生成に失敗しました。\n通常の命令に戻ります。`;
+                    startNewTask();
+                    return;
+                }
+                
+                // Gemini APIを使用して実況コメントを生成
+                const commentPrompt = `与えられた命令文を読み、それに対するM男調教の観点から「期待」「煽り」「応援」のいずれかを表現する実況コメントを日本語で1つ生成してください。
+                命令文: ${text}
+                コメント文の例:
+                - 「いいぞ、もっと苦しめ！」
+                - 「まだ終わりじゃない、さらに耐えろ！」
+                - 「ランキング1位の座を譲るな！」
+                - 「その屈辱的な姿をさらけ出しなさい！」
+                - 「システムへの服従、確認しました。」
+                生成するコメント文は上記の例を参考に、よりハードな内容で作成してください。`;
+                
+                chatHistory = [];
+                chatHistory.push({ role: "user", parts: [{ text: commentPrompt }] });
+                const commentPayload = { contents: chatHistory };
+                
+                const commentResponse = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(commentPayload)
+                });
+
+                if (commentResponse.ok) {
+                    const commentResult = await commentResponse.json();
+                    const commentText = commentResult?.candidates?.[0]?.content?.parts?.[0]?.text;
+                    if (commentText && window.firebaseUtils) {
+                        window.firebaseUtils.postChatMessage(commentText, true);
+                    }
+                }
+
+            } catch (error) {
+                console.error("Gemini API call error:", error);
+                robotVoiceElement.textContent = `【システムエラー】命令生成に失敗しました。\n通常の命令に戻ります。`;
+                startNewTask();
+                return;
+            } finally {
+                loadingIndicator.style.display = 'none';
+                stopButton.disabled = false;
+                ejaculationButton.disabled = false;
+                geminiCommandButton.disabled = false;
+                tweetButton.disabled = false;
+                chatSendButton.disabled = false;
+                chatInput.disabled = false;
+            }
+        }
+
+        // イベントリスナーの設定
+        startButton.addEventListener('click', () => {
+            if (!isManaging) {
+                isManaging = true;
+                startNewTask();
+                robotVoiceElement.textContent = "管理を開始します。指示に従い、寸止めを継続しなさい。";
+                stopButton.disabled = false;
+                ejaculationButton.disabled = false;
+                startButton.disabled = true;
+                tweetButton.disabled = false;
+                geminiCommandButton.disabled = false;
+                chatSendButton.disabled = false;
+                chatInput.disabled = false;
+                
+                if (window.firebaseUtils) {
+                    window.firebaseUtils.postChatMessage("管理が開始されました。被験者への命令を下しなさい。", true);
+                }
+            }
+        });
+
+        stopButton.addEventListener('click', () => {
+            if (isManaging) {
+                showMessage("【タスク完了】\n確認しました。次の命令に備えなさい。");
+                startNewTask();
+                if (window.firebaseUtils) {
+                    window.firebaseUtils.postChatMessage(`被験者が寸止めタスクを完了しました。現在の寸止め回数：${stopCount}回`, true);
+                }
+            }
+        });
+
+        ejaculationButton.addEventListener('click', () => {
+            if (isManaging) {
+                requestEjaculation();
+            }
+        });
+
+        tweetButton.addEventListener('click', () => {
+            const currentVoice = robotVoiceElement.textContent;
+            const tweetText = `【射精管理システム】\n現在の寸止め回数：${stopCount}\n\nロボからの命令：\n${currentVoice}\n\n#射精管理システム #オナ禁 #寸止めチャレンジ`;
+            const tweetUrl = `https://twitter.com/intent/tweet?text=${encodeURIComponent(tweetText)}`;
+            window.open(tweetUrl, '_blank');
+        });
+
+        geminiCommandButton.addEventListener('click', () => {
+            generateGeminiCommand();
+        });
+        
+        chatSendButton.addEventListener('click', () => {
+            const message = chatInput.value.trim();
+            if (message && window.firebaseUtils) {
+                window.firebaseUtils.postChatMessage(message);
+                chatInput.value = '';
+            }
+        });
+        
+        chatInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') {
+                chatSendButton.click();
+            }
+        });
+
+        messageCloseButton.addEventListener('click', hideMessageBox);
+
+        // 初期化時の状態設定
+        function initialize() {
+            stopCounterElement.textContent = stopCount;
+            timerDisplayElement.textContent = "00:00";
+            startButton.disabled = false;
+            stopButton.disabled = true;
+            ejaculationButton.disabled = true;
+            tweetButton.disabled = true;
+            geminiCommandButton.disabled = true;
+            chatSendButton.disabled = true;
+            chatInput.disabled = true;
+        }
+
+        initialize();
+
+    </script>
+</body>
+</html>
